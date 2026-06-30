@@ -2,18 +2,54 @@
 
 A voice-based AI interview coach that conducts realistic engineering practice interviews. Speak naturally — the coach asks questions, listens to your answers, and provides detailed feedback at the end.
 
-## Quick Start
+## System Requirements
+
+| Component | Minimum | Recommended |
+|---|---|---|
+| **CPU** | 2 cores, 2.0 GHz | 4 cores, 2.5 GHz |
+| **RAM** | 8 GB | 16 GB |
+| **Storage** | 2 GB free (models + venv) | 4 GB free |
+| **OS** | Windows 10+ (Piper TTS is Windows-only) | Windows 11 |
+| **Microphone** | Any built-in or USB mic | Headset with noise cancellation |
+| **Speakers** | Built-in speakers | Headphones (to prevent echo) |
+| **Network** | Broadband (Ollama API calls) | Broadband |
+| **Python** | 3.10+ | 3.11+ |
+
+**Software dependencies:**
+- [Ollama](https://ollama.com/) installed and running (`ollama serve`)
+- Ollama models pulled: `ollama pull gemma4:31b-cloud` and `ollama pull nomic-embed-text`
+
+## Setup from Scratch
+
+Clone the repository and set up the environment:
 
 ```powershell
+# 1. Clone
+git clone https://github.com/gitakhileshyadav/Interviewer-Voice-Agent.git
+cd Interviewer-Voice-Agent
+
+# 2. Create virtual environment (recommended)
+python -m venv coach_env
+.\coach_env\Scripts\Activate
+
+# 3. Install dependencies
 pip install -r requirements.txt
+
+# 4. Download Piper TTS binary and voice model
 python download_piper.py
+
+# 5. (Optional) Copy and edit environment config
+copy .env.example .env
+
+# 6. Run
 python run.py
 ```
 
-**Prerequisites:**
-- [Ollama](https://ollama.com/) running locally with `gemma4:31b-cloud` and `nomic-embed-text` pulled
-- A microphone and speakers
-- Windows (Piper TTS binary is Windows-only)
+**Verify Ollama is ready:**
+```powershell
+ollama list
+# Should show: gemma4:31b-cloud  and  nomic-embed-text
+```
 
 ---
 
