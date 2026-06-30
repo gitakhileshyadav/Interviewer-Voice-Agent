@@ -1,0 +1,26 @@
+# Virtual environment
+coach_env/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# Environment config
+.env
+
+# Runtime data (regenerated on startup)
+data/
+
+# Logs
+*.log
+startup*.log
+startup*_err.log
+
+# Generated audio
+*.wav
+test_tts.wav
+
+# OS
+.DS_Store
+Thumbs.db
