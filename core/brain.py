@@ -138,3 +138,54 @@ class Brain:
                     continue
                 yield "[Error: Cloud Brain connection timeout/failure]"
                 return
+
+    async def direct_query(self, prompt: str, system_prompt: str = "", max_tokens: int = 500, temperature: float = 0.3) -> str:
+        """
+        Non-streaming direct query to Ollama for agent use.
+        Does NOT include the interview coach system prompt.
+        Returns the full response text.
+        """
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+
+        payload = {
+            "model": self.model_name,
+            "messages": messages,
+            "stream": True,
+            "options": {
+                "num_predict": max_tokens,
+                "temperature": temperature,
+            }
+        }
+
+        text = ""
+        for attempt in range(3):
+            try:
+                async with httpx.AsyncClient(timeout=60.0) as client:
+                    async with client.stream("POST", self.api_url, json=payload) as response:
+                        if response.status_code == 500 and attempt < 2:
+                            await asyncio.sleep(1.0)
+                            continue
+                        if response.status_code != 200:
+                            return f"[Error: HTTP {response.status_code}]"
+                        async for line in response.aiter_lines():
+                            if line:
+                                try:
+                                    import json
+                                    data = json.loads(line)
+                                    chunk = data.get("message", {}).get("content", "")
+                                    if chunk:
+                                        text += chunk
+                                except (json.JSONDecodeError, KeyError):
+                                    continue
+                        break
+            except httpx.RequestError as e:
+                logger.error("direct_query network error: %s", e)
+                if attempt < 2:
+                    await asyncio.sleep(1.0)
+                    continue
+                return f"[Error: {e}]"
+
+        return text

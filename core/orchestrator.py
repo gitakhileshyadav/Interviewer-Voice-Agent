@@ -19,6 +19,7 @@ from core.stt_engine import STTEngine
 from core.tts_engine import TTSEngine
 from core.filler import FillerPlayer
 from core.embedding_manager import EmbeddingManager
+from core.agents import run_research_pipeline
 
 logger = logging.getLogger(__name__)
 
@@ -40,13 +41,14 @@ class Orchestrator:
         )
         
         # State management
-        self.state = "IDLE"  # IDLE, DOCUMENTS_READY, INTERVIEW_ACTIVE, RECORDING, THINKING, SPEAKING, FEEDBACK
+        self.state = "IDLE"  # IDLE, DOCUMENTS_READY, RESEARCHING, INTERVIEW_ACTIVE, RECORDING, THINKING, SPEAKING, FEEDBACK
         self.current_session_id = None
         self.document_context = ""
         self.documents_loaded = False
         self.interview_active = False
         self.total_interview_seconds = 1800  # 30 minutes default
         self.interview_start_time = 0.0
+        self.research_briefing = ""  # Compiled briefing from multi-agent research
         
         # Queue for UI thread updates
         self.loop = None
@@ -151,7 +153,11 @@ class Orchestrator:
                     self.current_session_id,
                     "Generate the first interview question based on the resume and job description",
                 )
-                self.document_context = "\n\n".join(chunks) if chunks else self.document_context
+                rag_context = "\n\n".join(chunks) if chunks else self.document_context
+                # Append multi-agent research briefing if available
+                if self.research_briefing:
+                    rag_context += f"\n\n[Research Briefing]\n{self.research_briefing}"
+                self.document_context = rag_context
             except Exception as e:
                 logger.warning("RAG query for first question failed: %s", e)
 
@@ -262,11 +268,72 @@ class Orchestrator:
             self.set_app_state("DOCUMENTS_READY")
             self.ui_update("documents_loaded", True)
             self.ui_update("add_system_message",
-                f"[Document: {chunks} chunks stored — click Start]")
+                f"[Document: {chunks} chunks stored — starting research]")
             logger.info("Document embedded (%d chunks) for session %s.", chunks, self.current_session_id[:8])
+
+            # Auto-trigger research pipeline
+            self.run_coroutine(self._run_research_pipeline(text))
         except Exception as e:
             logger.error("Document processing failed: %s", e, exc_info=True)
             self.ui_update("add_system_message", f"[Error processing document: {e}]")
+
+    async def _run_research_pipeline(self, doc_text: str):
+        """Run the multi-agent research pipeline (resume analysis + company/repo research)."""
+        try:
+            self.set_app_state("RESEARCHING")
+            self.ui_update("add_system_message", "[Researching resume, company, and GitHub links...]")
+
+            def progress_callback(phase: str):
+                logger.info("Research pipeline phase: %s", phase)
+
+            self.research_briefing = ""
+            result = await run_research_pipeline(
+                resume_text=doc_text,
+                job_description_text=doc_text,
+                progress_callback=progress_callback,
+            )
+
+            if result.briefing:
+                self.research_briefing = result.briefing.raw_findings
+                briefing_text = self._format_briefing_for_chat(result.briefing)
+                self.ui_update("add_system_message", briefing_text)
+                self.ui_update("research_complete", True)
+                logger.info("Research pipeline complete — briefing stored.")
+            else:
+                self.ui_update("add_system_message", "[Research complete — no significant findings]")
+                self.ui_update("research_complete", True)
+
+            # Ensure UI knows docs are ready even after research
+            if not self.documents_loaded:
+                self.documents_loaded = True
+                self.ui_update("documents_loaded", True)
+            self.set_app_state("DOCUMENTS_READY")
+        except Exception as e:
+            logger.error("Research pipeline failed: %s", e, exc_info=True)
+            self.ui_update("add_system_message", f"[Research error: {e}]")
+            self.set_app_state("DOCUMENTS_READY")
+
+    def re_run_research(self):
+        """Called from UI when user clicks research button."""
+        if self.document_context:
+            self.run_coroutine(self._run_research_pipeline(self.document_context))
+
+    @staticmethod
+    def _format_briefing_for_chat(briefing) -> str:
+        lines = ["[Interview Briefing — Multi-Agent Research Complete]"]
+        if briefing.candidate_profile:
+            lines.append(f"Profile: {briefing.candidate_profile}")
+        if briefing.key_skills:
+            lines.append(f"Key Skills: {', '.join(briefing.key_skills[:8])}")
+        if briefing.gaps_to_probe:
+            lines.append(f"Gaps to Probe: {', '.join(briefing.gaps_to_probe[:5])}")
+        if briefing.recommended_focus_areas:
+            lines.append(f"Focus Areas: {', '.join(briefing.recommended_focus_areas[:5])}")
+        if briefing.interview_questions_suggestions:
+            lines.append("Suggested Questions:")
+            for q in briefing.interview_questions_suggestions[:3]:
+                lines.append(f"  • {q}")
+        return "\n".join(lines)
 
     # --- Event handling ---
     def on_user_speech(self, text: str):

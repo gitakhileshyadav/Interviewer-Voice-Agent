@@ -55,7 +55,7 @@ class InterviewCoachUI(ctk.CTk):
         # --- SIDEBAR ---
         self.sidebar_frame = ctk.CTkFrame(self, width=170, corner_radius=0)
         self.sidebar_frame.grid(row=0, column=0, sticky="nsew")
-        self.sidebar_frame.grid_rowconfigure(5, weight=1)
+        self.sidebar_frame.grid_rowconfigure(6, weight=1)
 
         ctk.CTkLabel(self.sidebar_frame, text="COACH",
             font=ctk.CTkFont(size=14, weight="bold")
@@ -81,14 +81,21 @@ class InterviewCoachUI(ctk.CTk):
         )
         self.upload_btn.grid(row=3, column=0, padx=14, pady=(0, 6), sticky="ew")
 
+        self.research_btn = ctk.CTkButton(
+            self.sidebar_frame, text="Research & Analyze", height=28,
+            fg_color="#6366F1", hover_color="#4F46E5",
+            command=self.on_research_click, state="disabled"
+        )
+        self.research_btn.grid(row=4, column=0, padx=14, pady=(0, 6), sticky="ew")
+
         self.history_label = ctk.CTkLabel(
             self.sidebar_frame, text="Sessions",
             font=ctk.CTkFont(size=10, weight="bold")
         )
-        self.history_label.grid(row=4, column=0, padx=14, pady=(8, 2), sticky="w")
+        self.history_label.grid(row=5, column=0, padx=14, pady=(8, 2), sticky="w")
 
         self.history_buttons_frame = ctk.CTkFrame(self.sidebar_frame, fg_color="transparent")
-        self.history_buttons_frame.grid(row=5, column=0, padx=8, pady=2, sticky="nsew")
+        self.history_buttons_frame.grid(row=6, column=0, padx=8, pady=2, sticky="nsew")
         self.session_buttons = []
 
         # Compact status bar at bottom
@@ -98,7 +105,7 @@ class InterviewCoachUI(ctk.CTk):
             fg_color="#1E1E24", corner_radius=6,
             anchor="w", padx=8, pady=4
         )
-        self.status_bar.grid(row=6, column=0, padx=10, pady=10, sticky="sew")
+        self.status_bar.grid(row=7, column=0, padx=10, pady=10, sticky="sew")
 
         # --- MAIN ---
         self.main_frame = ctk.CTkFrame(self, fg_color="transparent")
@@ -182,6 +189,9 @@ class InterviewCoachUI(ctk.CTk):
     def on_start_interview_click(self):
         self.orchestrator.start_interview()
         self.start_interview_btn.configure(state="disabled", text="▶ Interview Started")
+
+    def on_research_click(self):
+        self.orchestrator.re_run_research()
 
     def on_upload_click(self):
         file_path = filedialog.askopenfilename(
@@ -270,6 +280,7 @@ class InterviewCoachUI(ctk.CTk):
                     colors = {
                         "IDLE": "#3A3A3A",
                         "DOCUMENTS_READY": "#F59E0B",
+                        "RESEARCHING": "#6366F1",
                         "INTERVIEW_ACTIVE": "#22C55E",
                         "LISTENING": "#22C55E",
                         "RECORDING": "#EF233C",
@@ -283,6 +294,7 @@ class InterviewCoachUI(ctk.CTk):
                     banner_configs = {
                         "IDLE": ("Upload a document to begin", "#9CA3AF"),
                         "DOCUMENTS_READY": ("Ready — click Start", "#F59E0B"),
+                        "RESEARCHING": ("Researching...", "#6366F1"),
                         "INTERVIEW_ACTIVE": ("First question...", "#22C55E"),
                         "LISTENING": ("Mic on — speak now", "#22C55E"),
                         "RECORDING": ("Listening...", "#EF233C"),
@@ -301,6 +313,10 @@ class InterviewCoachUI(ctk.CTk):
 
                 elif event_type == "documents_loaded":
                     self.start_interview_btn.configure(state="normal")
+                    self.research_btn.configure(state="normal")
+
+                elif event_type == "research_complete":
+                    self.research_btn.configure(state="normal")
                     
                 elif event_type == "interview_start":
                     total = data.get("total_seconds", 1800)
