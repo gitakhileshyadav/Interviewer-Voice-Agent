@@ -61,157 +61,213 @@ ollama list
 # Should show: gemma4:31b-cloud  and  nomic-embed-text
 ```
 
-## Architecture
+## Architecture — DFD Level 2
+
+The diagram below covers the entire system: external entities, main processes (Level 1),
+
+sub-processes (Level 2), data stores, and all data flows between them.
 
 ```
-run.py                         # Entry point — creates DashboardApp, installs admin logging
-│
-├── ui/dashboard.py            # Main CTk window (960×640)
-│   ├── Sidebar: upload resume/JD, session checkboxes, status bar
-│   ├── 4 feature cards in 2×2 grid
-│   ├── Event queue → routes to child windows
-│   └── Launches Toplevel windows for each feature
-│
-├── ui/interview_window.py     # Voice interview Toplevel (760×520)
-│   ├── Chat bubbles with streaming text
-│   ├── 30-minute timer, state indicator, Stop Session button
-│   └── Thread-safe event queue from orchestrator
-│
-├── ui/analysis_window.py      # Resume analysis Toplevel (800×600)
-│   ├── 4 tabs: Skills, Gaps, Research, Recommendations
-│   └── Generate Report → LLM-powered Job Fit Report
-│
-├── ui/coach_window.py         # Coaching assistant Toplevel (700×500)
-│   ├── Chat with session-aware AI
-│   ├── Context indicator (resume + session count)
-│   └── Refresh button to re-fetch session summaries
-│
-├── ui/job_search_window.py    # Job search Toplevel (900×700)
-│   ├── Search SimplyHired by title/location/keywords
-│   ├── Structured job cards with salary/rating/tags
-│   └── Analyze Match → LLM resume-vs-job comparison
-│
-├── core/orchestrator.py       # Main controller — owns all engines
-│   ├── DatabaseManager (async SQLite via aiosqlite)
-│   ├── Brain (Ollama LLM client — streaming + direct_query)
-│   ├── GroqSTTEngine (cloud STT via Groq Whisper API)
-│   ├── TTSEngine (Piper offline TTS)
-│   ├── FillerPlayer (300ms thinking sound)
-│   └── EmbeddingManager (ChromaDB + Ollama nomic-embed-text)
-│
-├── core/session_state.py      # Singleton — shared state across all windows
-│   ├── resume_text, job_description_text, merged_doc_text
-│   ├── resume_analysis, research_briefing
-│   ├── selected_session_ids (from dashboard checkboxes)
-│   └── db, brain, embedder references (wired by orchestrator)
-│
-├── core/agents/               # Multi-agent LangGraph research pipeline
-│   ├── graph.py               # Self-contained StateGraph engine
-│   ├── models.py              # Pydantic data models
-│   ├── supervisor_agent.py    # Routes analysis → research → done
-│   ├── resume_analysis_agent.py  # Extract skills, gaps, profile
-│   ├── research_agent.py      # Company/GitHub research
-│   └── mcp_manager.py         # ToolManager: GitHub REST API + web fetching
-│
-├── admin/                     # Admin logging & dashboard
-│   ├── log_database.py        # SQLite admin log DB (data/admin_logs.db)
-│   ├── log_handler.py         # Python logging.Handler → admin DB
-│   ├── log_agent.py           # LogAgent — LLM daily reports from logs
-│   └── admin_panel.py         # Standalone CTk window (1200×800)
-│
-├── database_manager.py        # Async SQLite — sessions, messages, context window
-├── download_piper.py          # Downloads Piper binary + voice model
-├── .env / .env.example        # Groq API key, STT config
-└── requirements.txt           # Python packages
+                                 LEVEL 0 — EXTERNAL ENTITIES
+  ┌──────────────────────────────────────────────────────────────────────────────────────────────────────┐
+  │                                                                                                      │
+  │  ┌──────────────────────────────────────┐            ┌──────────────────────────────────────────────┐ │
+  │  │             USER (External)          │            │          Groq API (External)                  │ │
+  │  │  • Speaks into microphone            │            │  https://api.groq.com/openai/v1/              │ │
+  │  │  • Types text in chat entry          │            │  /audio/transcriptions                        │ │
+  │  │  • Clicks dashboard cards/buttons    │            │  (cloud Whisper-large-v3-turbo)               │ │
+  │  │  • Hears TTS audio output            │            └────────────┬───────────────────────────────────┘ │
+  │  └──┬──────┬──────┬──────────┬─────────┘                         ▲                                   │
+  │     │audio │text  │clicks    │hear audio      POST audio ────────┘                                   │
+  │     │      │      │          │               JSON transcription                                      │
+  │     │      │      │          │                                                                       │
+  │     │      │      │          │               ┌──────────────────────────────────────────────┐        │
+  │     │      │      │          │               │          Ollama (External)                    │        │
+  │     │      │      │          │               │  http://localhost:11434/api/chat              │        │
+  │     │      │      │          │               │  • gemma4:31b-cloud (LLM)                    │        │
+  │     │      │      │          │               │  • nomic-embed-text (embeddings)             │        │
+  │     │      │      │          │               └────────────┬──────────────────────────────────┘        │
+  │     │      │      │          │                            ▲                                           │
+  │     ▼      ▼      ▼          │         stream/direct ─────┘                                           │
+  └──────────────────────────────┼───────────────────────────────────────────────────────────────────────┘
+                                 │
+              ┌──────────────────┴──────────────────────────────────────────────────────────────────────┐
+              │                        LEVEL 1 & 2 — MAIN PROCESSES                                     │
+              │                                                                                          │
+              │  ┌──────────────────────────────────────────────────────────────────────────────────────┐ │
+              │  │ 1. GroqSTTEngine (core/groq_stt_engine.py)                                          │ │
+              │  │    Process: Capture audio → VAD → energy gate → silence detection → POST to Groq    │ │
+              │  │    Sub-processes: 1a) WebRTC VAD (Mode 3, 30ms frames)                              │ │
+              │  │                   1b) Two-tier RMS gate (200/300) — rejects echo during TTS         │ │
+              │  │                   1c) Recording state machine — 300ms speak / 900ms silence         │ │
+              │  │                   1d) Barge-in (360ms speech during TTS → interrupt)                │ │
+              │  │                   1e) Groq HTTP POST with 30s utterance guard                       │ │
+              │  └──────────────────────────┬──────────────────────────────────────────────────────────┘ │
+              │                             │transcribed text                                            │
+              │                             ▼                                                            │
+              │  ┌──────────────────────────────────────────────────────────────────────────────────────┐ │
+              │  │ 2. DashboardApp (ui/dashboard.py)                                                   │ │
+              │  │    Process: Root CTk window (960×640) — routes events, manages sessions              │ │
+              │  │    Sub-processes: 2a) File upload (resume/JD PDF/DOCX/TXT parser)                    │ │
+              │  │                   2b) Session checkbox management → selected_session_ids             │ │
+              │  │                   2c) Event queue (queue.Queue, 50ms poll) → routes to child windows │ │
+              │  │                   2d) Status bar (cloud/STT/TTS/embed icons)                         │ │
+              │  └───────┬────────────────────────────────────┬─────────────────────────────────────────┘ │
+              │          │launches Toplevel                   │routes events                               │
+              │          ▼                                    ▼                                           │
+              │  ┌──────────────────────────────────────────────────────────────────────────────────────┐ │
+              │  │ 3. Orchestrator (core/orchestrator.py) — Background asyncio thread                   │ │
+              │  │    Process: Central controller — owns all engines, manages interview state machine   │ │
+              │  │    Sub-processes:                                                                     │ │
+              │  │    ┌──────────────────────────────────────────────────────────────────────────┐      │ │
+              │  │    │ 3a) DB Manager (database_manager.py) 3b) Brain (core/brain.py)           │      │ │
+              │  │    │     Async SQLite (aiosqlite)                Ollama streaming + direct     │      │ │
+              │  │    │     • sessions table (UUID, title, time)    • stream_response() — incr.   │      │ │
+              │  │    │     • messages table (role, content, ts)    • direct_query() — non-stream  │      │ │
+              │  │    │     • get_context_window() last 3 pairs     • check_connection() health    │      │ │
+              │  │    └────────────────────────────────────────────┴──────────────────────────────┘      │ │
+              │  │    ┌────────────────────────────────────────────┐──────────────────────────────┐      │ │
+              │  │    │ 3c) Embedding Manager (embedding_mgr.py)   │ 3d) TTSEngine (core/tts.py)  │      │ │
+              │  │    │     ChromaDB + nomic-embed-text            │     Piper offline TTS         │      │ │
+              │  │    │     • add_document() → chunk→embed→upsert  │     • asyncio.Lock serialises  │      │ │
+              │  │    │     • query() → embed→top-3 chunks (RAG)  │     • pre-buffering 1s PCM     │      │ │
+              │  │    │     • clears prev chunks on re-upload      │     • pipe kill on stop()      │      │ │
+              │  │    └────────────────────────────────────────────┴──────────────────────────────┘      │ │
+              │  │    ┌────────────────────────────────────────────┐                                    │ │
+              │  │    │ 3e) Filler Player (core/filler.py)         │                                    │ │
+              │  │    │     300ms thinking sound during LLM delay   │                                    │ │
+              │  │    └────────────────────────────────────────────┘                                    │ │
+              │  │    ┌────────────────────────────────────────────┐                                    │ │
+              │  │    │ 3f) State Machine                          │                                    │ │
+              │  │    │  IDLE→DOCUMENTS_READY→INTERVIEW_ACTIVE     │                                    │ │
+              │  │    │  →LISTENING↔RECORDING↔THINKING↔SPEAKING      │                                    │ │
+              │  │    │  →FEEDBACK                                 │                                    │ │
+              │  │    │  30-min timer, silence timeout, barge-in   │                                    │ │
+              │  │    └────────────────────────────────────────────┘                                    │ │
+              │  └──────────────────────┬───────────────────────────────────────────────────────────────┘ │
+              │                         │writes/reads                                                    │
+              │                         ▼                                                                │
+              │  ┌──────────────────────────────────────────────────────────────────────────────────────┐ │
+              │  │ 4. SessionState (core/session_state.py) — Singleton                                  │ │
+              │  │    Data store in memory: resume_text, jd_text, merged_doc_text, resume_analysis,     │ │
+              │  │    research_briefing, selected_session_ids, db/brain/embedder references              │ │
+              │  │    Methods: summarize_sessions(session_ids) — LLM per session (2-3 sentences)        │ │
+              │  └──────────┬──────────────────────┬─────────────────────────────┬───────────────────────┘ │
+              │             │                      │                             │                         │
+              │    ┌────────┴────────┐    ┌────────┴────────┐        ┌───────────┴───────────┐             │
+              │    │                 │    │                 │        │                      │             │
+              │    ▼                 ▼    ▼                 ▼        ▼                      ▼             │
+              │  ┌──────────────────────────────────────────────────────────────────────────────────────┐ │
+              │  │ 5. UI Child Windows (Toplevel) — Each reads SessionState + calls Orchestrator        │ │
+              │  │                                                                                      │ │
+              │  │  ┌─────────────────────┐  ┌─────────────────────┐  ┌────────────────────────────┐   │ │
+              │  │  │ 5a) InterviewWindow  │  │ 5b) AnalysisWindow  │  │ 5c) CoachWindow            │   │ │
+              │  │  │ (760×520)           │  │ (800×600)           │  │ (700×500)                   │   │ │
+              │  │  │ Chat bubbles+timer  │  │ • Run Analysis      │  │ • Chat with session-aware   │   │ │
+              │  │  │ Stop Session button │  │ • 4 tabs            │  │   AI (summaries from        │   │ │
+              │  │  │ State indicator     │  │ • Generate Report   │  │   selected_session_ids)     │   │ │
+              │  │  │ Voice + text input  │  │ → Job Fit Report    │  │ • Refresh button            │   │ │
+              │  │  └─────────────────────┘  └───────┬─────────────┘  └────────────────────────────┘   │ │
+              │  │                                    │triggers                                          │ │
+              │  │                                    ▼                                                 │ │
+              │  │                           ┌─────────────────────────────────────────────────┐        │ │
+              │  │                           │ 6. Multi-Agent Research Pipeline (core/agents/) │        │ │
+              │  │                           │    Sub-processes:                               │        │ │
+              │  │                           │    6a) StateGraph (graph.py) — lightweight      │        │ │
+              │  │                           │        arun() engine (no langgraph dep)          │        │ │
+              │  │                           │    6b) SupervisorAgent — routes:                 │        │ │
+              │  │                           │        analyze → research → done                 │        │ │
+              │  │                           │    6c) ResumeAnalysisAgent — extract profile,    │        │ │
+              │  │                           │        skills, gaps, focus areas from resume+JD  │        │ │
+              │  │                           │    6d) ResearchAgent — company web fetch +       │        │ │
+              │  │                           │        GitHub REST API (repos, README, commits)   │        │ │
+              │  │                           │    6e) ToolManager (mcp_manager.py) — httpx HTTP  │        │ │
+              │  │                           │        client for web fetching + GitHub API      │        │ │
+              │  │                           │    Output: InterviewBriefing → SessionState      │        │ │
+              │  │                           └─────────────────────────────────────────────────┘        │ │
+              │  │                                                                                      │ │
+              │  │  ┌─────────────────────┐                                                            │ │
+              │  │  │ 5d) JobSearchWindow  │                                                            │ │
+              │  │  │ (900×700)           │                                                            │ │
+              │  │  │ • Search SimplyHired│                                                            │ │
+              │  │  │ • Job cards (salary, │                                                            │ │
+              │  │  │   rating, location)  │                                                            │ │
+              │  │  │ • Fetch Descriptions │                                                            │ │
+              │  │  │   (JSON-LD)          │                                                            │ │
+              │  │  │ • Analyze Match vs   │                                                            │ │
+              │  │  │   resume (LLM)       │                                                            │ │
+              │  │  │ Uses ToolManager (6e)│                                                            │ │
+              │  │  └─────────────────────┘                                                            │ │
+              │  └──────────────────────────────────────────────────────────────────────────────────────┘ │
+              │                                                                                          │
+              │  ┌──────────────────────────────────────────────────────────────────────────────────────┐ │
+              │  │ 7. Admin System (separate subprocess)                                                │ │
+              │  │                                                                                      │ │
+              │  │  ┌──────────────────────────────────────────────────────────────┐                   │ │
+              │  │  │ 7a) AdminLogHandler (admin/log_handler.py) — Python logging  │                   │ │
+              │  │  │     Handler installed at startup by run.py                  │                   │ │
+              │  │  │     Writes all log records to admin_logs.db                 │                   │ │
+              │  │  └──────────────────────┬───────────────────────────────────────┘                   │ │
+              │  │                         │writes                                                    │ │
+              │  │                         ▼                                                          │ │
+              │  │  ┌──────────────────────────────────────────────────────────────┐                   │ │
+              │  │  │ 7b) AdminLogDB (admin/log_database.py) — SQLite (WAL mode)   │                   │ │
+              │  │  │     check_same_thread=False, schema: admin_logs table         │                   │ │
+              │  │  │     Methods: insert_log, get_recent_logs, error_summary,      │                   │ │
+              │  │  │              get_agent_stats                                   │                   │ │
+              │  │  └──────────────────────┬───────────────────────────────────────┘                   │ │
+              │  │                         │                                                          │ │
+              │  │              ┌──────────┴──────────┐                                               │ │
+              │  │              ▼                     ▼                                                │ │
+              │  │  ┌─────────────────────┐  ┌──────────────────────────────────────────────────────┐  │ │
+              │  │  │ 7c) AdminPanel      │  │ 7d) LogAgent (admin/log_agent.py)                    │  │ │
+              │  │  │     (admin/         │  │     Own Brain instance (separate LLM context)         │  │ │
+              │  │  │      admin_panel.py) │  │     generate_daily_report() → LLM summary from logs │  │ │
+              │  │  │     Standalone CTk   │  └──────────────────────────────────────────────────────┘  │ │
+              │  │  │     1200×800 window  │                                                          │ │
+              │  │  │     4 tabs:          │                                                          │ │
+              │  │  │     • Dashboard      │                                                          │ │
+              │  │  │     • Agent Logs     │                                                          │ │
+              │  │  │     • Performance    │                                                          │ │
+              │  │  │     • User Activity  │                                                          │ │
+              │  │  │     Auto-refresh 15s │                                                          │ │
+              │  │  │     Run Log Analysis │                                                          │ │
+              │  │  └─────────────────────┘                                                          │ │
+              │  └──────────────────────────────────────────────────────────────────────────────────────┘ │
+              └──────────────────────────────────────────────────────────────────────────────────────────┘
+
+                                                   DATA STORES
+
+                    ┌──────────────────────┐     ┌─────────────────────┐     ┌───────────────────────┐
+                    │ SQLite DB            │     │ ChromaDB            │     │ Admin Log DB          │
+                    │ data/coach.db        │     │ data/chroma/        │     │ data/admin_logs.db    │
+                    │ • sessions table     │     │ • document_contexts  │     │ • admin_logs table    │
+                    │ • messages table     │     │   collection        │     │ • WAL mode            │
+                    │ • WAL + NORMAL sync  │     │ • HNSW index        │     │ • check_same_thread   │
+                    │ • 8 MB cache         │     │ • cosine similarity │     │   = False             │
+                    └──────────────────────┘     └─────────────────────┘     └───────────────────────┘
 ```
 
-### Data flow — Interview Coach
+### Data Flow Summary
 
-```
-  ┌────────────────────────────────────────────────────────────┐
-  │                USER SPEAKS (microphone)                     │
-  └──────────┬─────────────────────────────────────────────────┘
-             ▼
-  ┌──────────────────────────────────────────┐
-  │  GroqSTTEngine                           │
-  │  • WebRTC VAD Mode 3 (aggressive)        │
-  │  • Two-tier energy gate (200/300)        │
-  │  • Silence detection → recording window  │
-  │  • Barge-in during TTS playback          │
-  │  • POST to api.groq.com/openai/v1/       │
-  │    audio/transcriptions                  │
-  │  • Sanity checks, 30s max utterance      │
-  └──────────────────────┬───────────────────┘
-                         ▼
-  ┌──────────────────────────────────────────┐
-  │  Orchestrator                            │
-  │  • Saves user message to SQLite          │
-  │  • Plays filler "thinking" sound         │
-  │  • Queries ChromaDB for RAG context      │
-  │  • Detects feedback keywords → full      │
-  │    history + sets FEEDBACK state         │
-  │  • Sends context to Brain for streaming  │
-  └──────────────────────┬───────────────────┘
-                         ▼
-  ┌──────────────────────────────────────────┐
-  │  Brain (Ollama gemma4:31b-cloud)         │
-  │  • stream_response() — incremental       │
-  │  • direct_query() — for agents/coach     │
-  │  • HTTP 500 retry (2 attempts)           │
-  │  • 150-token limit, temp 0.7             │
-  └──────────────────────┬───────────────────┘
-                         ▼
-  ┌──────────────────────────────────────────┐
-  │  Stream response → sentence buffer       │
-  │  → TTS speak()                            │
-  │  • Split on punctuation or 12-word        │
-  │  • TTSEngine writes PCM to PyAudio       │
-  │    via Piper subprocess                  │
-  │  • asyncio.Lock serialises calls         │
-  └──────────────────────┬───────────────────┘
-                         ▼
-  ┌──────────────────────────────────────────┐
-  │  UI updates: streaming text, state,      │
-  │  timer, status bar                       │
-  └──────────────────────────────────────────┘
-```
+| # | Flow | Source | Destination | Data |
+|---|---|---|---|---|
+| F1 | Audio capture | Mic (User) | GroqSTTEngine | Raw PCM frames (16-bit, 16kHz mono) |
+| F2 | STT request | GroqSTTEngine | Groq API (cloud) | WAV audio via HTTP POST |
+| F3 | Transcription | Groq API | Orchestrator (via callback) | Transcribed text string |
+| F4 | User click/file | Dashboard | Orchestrator | Events: upload, start, stop, research |
+| F5 | LLM stream response | Orchestrator (Brain→Ollama) | InterviewWindow | Streaming text chunks (chat bubbles) |
+| F6 | TTS speak | Orchestrator (TTSEngine→Piper) | Speaker (User) | PCM audio via PyAudio |
+| F7 | RAG query | Orchestrator (EmbeddingMgr) | ChromaDB | Embedding query → top-3 chunks |
+| F8 | Session CRUD | Orchestrator (DB Manager) | SQLite DB | SQL queries (sessions, messages) |
+| F9 | Context read | UI Windows | SessionState | resume_text, briefing, session_ids |
+| F10 | Research trigger | AnalysisWindow | Multi-Agent Pipeline | resume+JD text |
+| F11 | Job search | JobSearchWindow | SimplyHired (web) | HTTP GET search + detail pages |
+| F12 | Log write | AdminLogHandler (run.py) | Admin Log DB | Log records (level, message, time) |
+| F13 | Log read | AdminPanel / LogAgent | Admin Log DB | SQL queries (recent logs, stats) |
+| F14 | Daily report | LogAgent | AdminPanel UI | LLM-generated summary from logs |
 
-### Data flow — Multi-Agent Research Pipeline
-
-```
-  resume_text + job_description_text
-              │
-              ▼
-  ┌─────────────────────┐
-  │  StateGraph.arun()  │
-  └──────────┬──────────┘
-             │
-  ┌──────────▼──────────┐
-  │  SupervisorAgent    │←── routes based on progress
-  │  (orchestrates)     │
-  └──────────┬──────────┘
-       ┌─────┴─────┐
-       ▼           ▼
-  ┌─────────┐ ┌─────────┐
-  │Resume   │ │Research │
-  │Analysis │ │Agent    │
-  │Agent    │ │• GitHub │
-  │• skills │ │  repos  │
-  │• gaps   │ │• README │
-  │• profile│ │• web    │
-  └─────────┘ └─────────┘
-       │           │
-       └─────┬─────┘
-             ▼
-  ┌─────────────────────┐
-  │  InterviewBriefing  │
-  │  → research_briefing│
-  │  → stored in        │
-  │    SessionState     │
-  └─────────────────────┘
-```
-
-### State machine — Interview
+### Interview State Machine
 
 ```
 IDLE ──► DOCUMENTS_READY ──► INTERVIEW_ACTIVE ──► LISTENING
