@@ -19,6 +19,7 @@ import json
 import logging
 import re
 from typing import Optional
+from urllib.parse import unquote
 
 import httpx
 
@@ -30,7 +31,7 @@ USER_AGENT = "InterviewCoach/1.0"
 
 class ToolManager:
     def __init__(self):
-        self._http = httpx.Client(timeout=15.0, follow_redirects=True)
+        self._http = httpx.Client(timeout=15.0, follow_redirects=True, verify=False)
         self._executor = concurrent.futures.ThreadPoolExecutor(max_workers=1, thread_name_prefix="tools")
 
     def close(self):
@@ -122,6 +123,100 @@ class ToolManager:
             logger.error("github_search_repositories(%s) failed: %s", query, e)
             return []
 
+    # ── Job Search (SimplyHired) ────────────────────────────────────
+
+    async def search_jobs(self, what: str, where: str = "") -> list[dict]:
+        """Search SimplyHired for jobs matching query. Returns list of job dicts."""
+        base = "https://www.simplyhired.com/search"
+        params = f"?q={what.replace(' ', '+')}"
+        if where:
+            params += f"&l={where.replace(' ', '+')}"
+        url = base + params
+        try:
+            resp = await self._async_get(url)
+            if resp.status_code != 200:
+                logger.warning("SimplyHired returned %d", resp.status_code)
+                return []
+            html = resp.text
+            match = re.search(
+                r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>',
+                html, re.DOTALL
+            )
+            if not match:
+                logger.warning("No __NEXT_DATA__ in SimplyHired page")
+                return []
+            data = json.loads(match.group(1))
+            jobs = data.get("props", {}).get("pageProps", {}).get("jobs", [])
+            results = []
+            for job in jobs:
+                encoded = job.get("encodedUrl", "")
+                if encoded.startswith("%2F"):
+                    bot_url = "https://www.simplyhired.com" + unquote(
+                        encoded.split("%3F")[0]  # strip tracking params
+                    )
+                else:
+                    bot_url = "https://www.simplyhired.com" + job.get("botUrl", "")
+                results.append({
+                    "title": job.get("title", ""),
+                    "company": job.get("company", ""),
+                    "location": job.get("location", ""),
+                    "snippet": job.get("snippet", ""),
+                    "salary": job.get("salaryInfo", ""),
+                    "job_type": ", ".join(job.get("jobTypes", [])),
+                    "remote": ", ".join(job.get("remoteAttributes", [])),
+                    "requirements": job.get("requirements", []),
+                    "rating": job.get("companyRating", 0),
+                    "url": bot_url,
+                    "source": "simplyhired",
+                })
+            return results
+        except Exception as e:
+            logger.error("search_jobs failed: %s", e)
+            return []
+
+    async def get_job_details(self, url: str) -> dict:
+        """Fetch full job description from a SimplyHired job page."""
+        try:
+            resp = await self._async_get(url)
+            if resp.status_code != 200:
+                return {"error": f"HTTP {resp.status_code}", "url": url}
+            html = resp.text
+            job_data = {"url": url}
+            # Extract JSON-LD
+            ld = re.search(
+                r'<script type="application/ld\+json"[^>]*>(.*?)</script>',
+                html, re.DOTALL
+            )
+            if ld:
+                try:
+                    parsed = json.loads(ld.group(1))
+                    if isinstance(parsed, dict) and parsed.get("@type") == "JobPosting":
+                        job_data["description"] = parsed.get("description", "")
+                        job_data["title"] = parsed.get("title", "")
+                        job_data["date_posted"] = parsed.get("datePosted", "")
+                        job_data["employment_type"] = parsed.get("employmentType", "")
+                        job_data["identifier"] = parsed.get("identifier", "")
+                except json.JSONDecodeError:
+                    pass
+            # Extract from __NEXT_DATA__ as fallback
+            if "description" not in job_data:
+                match = re.search(r'<script id="__NEXT_DATA__"[^>]*>(.*?)</script>', html, re.DOTALL)
+                if match:
+                    data = json.loads(match.group(1))
+                    props = data.get("props", {}).get("pageProps", {})
+                    job_data["description"] = props.get("jobDescriptionHtml", "")
+                    job_data["title"] = props.get("jobTitle", job_data.get("title", ""))
+            # Clean description
+            desc = job_data.get("description", "")
+            if desc:
+                desc = re.sub(r"<[^>]+>", "\n", desc)
+                desc = re.sub(r"\n\s*\n", "\n", desc).strip()
+                job_data["description"] = desc
+            return job_data
+        except Exception as e:
+            logger.error("get_job_details(%s) failed: %s", url, e)
+            return {"error": str(e), "url": url}
+
     # ── Web Tools ───────────────────────────────────────────────────
 
     async def web_fetch_text(self, url: str, max_chars: int = 5000) -> str:
@@ -162,10 +257,22 @@ class ToolManager:
 
     # ── Internals ───────────────────────────────────────────────────
 
+    @staticmethod
+    def _normalize_url(url: str) -> str:
+        url = url.strip()
+        if not url:
+            return url
+        if url.startswith("//"):
+            url = "https:" + url
+        elif "://" not in url:
+            url = "https://" + url
+        return url
+
     async def _async_get(self, url: str) -> httpx.Response:
         """Run a synchronous httpx GET in a thread to keep asyncio compatibility."""
         import asyncio
         loop = asyncio.get_running_loop()
+        url = self._normalize_url(url)
         return await loop.run_in_executor(self._executor, lambda: self._http.get(url, headers={"User-Agent": USER_AGENT}))
 
     @staticmethod

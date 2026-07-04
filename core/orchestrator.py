@@ -15,11 +15,12 @@ from pathlib import Path
 from typing import Optional
 from database_manager import DatabaseManager
 from core.brain import Brain
-from core.stt_engine import STTEngine
+from core.groq_stt_engine import GroqSTTEngine
 from core.tts_engine import TTSEngine
 from core.filler import FillerPlayer
 from core.embedding_manager import EmbeddingManager
 from core.agents import run_research_pipeline
+from core.session_state import SessionState
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +34,10 @@ class Orchestrator:
         # Core engines
         self.db = DatabaseManager()
         self.brain = Brain()
-        self.stt = STTEngine(app_state_callback=self.get_app_state)
+        self.stt = GroqSTTEngine(
+            app_state_callback=self.get_app_state,
+            error_callback=lambda msg: self.ui_update("add_system_message", f"[{msg}]"),
+        )
         self.tts = TTSEngine(error_callback=lambda msg: self.ui_update("add_system_message", f"[{msg}]"))
         self.filler = FillerPlayer()
         self.embedder = EmbeddingManager(
@@ -75,6 +79,12 @@ class Orchestrator:
         try:
             # Connect Database
             self.loop.run_until_complete(self.db.connect())
+
+            # Wire up SessionState singleton so CoachWindow etc. can access DB + Brain
+            ss = SessionState()
+            ss.db = self.db
+            ss.brain = self.brain
+            ss.embedder = self.embedder
             
             # Start STT run loop as a background task
             self.loop.create_task(self.stt.run())
@@ -82,8 +92,7 @@ class Orchestrator:
             # Verify engines status (includes embed model check)
             self.loop.create_task(self.check_engines_status())
             
-            # Speak initial greeting
-            self.loop.create_task(self.play_initial_greeting())
+
             
         except Exception as e:
             logger.error("Async loop setup failed: %s", e, exc_info=True)
@@ -104,7 +113,7 @@ class Orchestrator:
         embed_available = await self.embedder.check_embed_model()
         self.ui_update("status", {
             "cloud": "Connected" if cloud_connected else "Disconnected",
-            "stt": "Ready" if self.stt.model_ready else "Loading",
+            "stt": "Groq API",
             "tts": "Ready" if self.tts.is_piper_ready() else "Error",
             "embed": "Ready" if embed_available else "Unavailable"
         })
@@ -134,10 +143,29 @@ class Orchestrator:
         """Begin the timed interview session."""
         self.run_coroutine(self._begin_interview())
 
+    def stop_interview(self):
+        """End the interview session immediately (mic off, back to ready)."""
+        if not self.interview_active:
+            return
+        self.interview_active = False
+        self.stt.pause()
+        self.tts.stop()
+        if self.stream_task:
+            self.stream_task.cancel()
+        state = "DOCUMENTS_READY" if self.documents_loaded else "IDLE"
+        self.set_app_state(state)
+        self.ui_update("add_system_message", "[Interview ended by user]")
+        self.ui_update("stop_interview", None)
+
     async def _begin_interview(self):
         try:
+            if not self.current_session_id:
+                self.current_session_id = await self.db.create_session("Interview Session")
+                sessions = await self.db.get_last_three_sessions()
+                self.ui_update("sessions_refresh", sessions)
             self.interview_active = True
             self.interview_start_time = time.time()
+            self.stt.resume()
             self.set_app_state("THINKING")
             self.ui_update("interview_start", {"total_seconds": self.total_interview_seconds})
 
@@ -179,6 +207,7 @@ class Orchestrator:
             self.ui_update("timer_tick", remaining)
             if remaining <= 0:
                 self.interview_active = False
+                self.stt.pause()
                 self.ui_update("timer_expired", None)
                 self.ui_update("add_system_message", "[Time's up — requesting feedback]")
                 # Automatically request feedback from the LLM
@@ -186,26 +215,7 @@ class Orchestrator:
                 break
             await asyncio.sleep(1.0)
 
-    async def play_initial_greeting(self):
-        """Plays a spoken welcome prompt so the user knows they can speak immediately."""
-        try:
-            await asyncio.sleep(2.0)  # Wait for UI window to load
-            # Ensure session exists
-            if not self.current_session_id:
-                self.current_session_id = await self.db.create_session("Initial Practice")
-                sessions = await self.db.get_last_three_sessions()
-                self.ui_update("sessions_refresh", sessions)
-                
-            greeting = "Hello! I am your engineering interview coach. Please upload your resume and the job description so I can tailor the questions."
-            
-            self.set_app_state("SPEAKING")
-            self.ui_update("add_message", {"role": "assistant", "content": greeting})
-            await self.tts.speak(greeting)
-        except Exception as e:
-            logger.error("Initial greeting failed: %s", e, exc_info=True)
-            self.ui_update("add_system_message", f"[Greeting error: {e}]")
-        finally:
-            self.set_app_state("LISTENING")
+
 
     def run_coroutine(self, coro):
         """Utility to safely run a coroutine in the background thread loop."""
@@ -372,6 +382,8 @@ class Orchestrator:
 
             # When feedback is requested during an interview, send the full conversation history
             if is_feedback_request and self.interview_active:
+                self.interview_active = False
+                self.stt.pause()
                 history = await self.db.get_session_history(self.current_session_id)
                 self.set_app_state("FEEDBACK")
                 self.ui_update("add_system_message", "[Generating feedback...]")
@@ -453,6 +465,7 @@ class Orchestrator:
     def shutdown(self):
         """Cleanup all engine and database resources."""
         self.interview_active = False
+        self.stt.pause()
         self.tts.close()
         self.stt.stop()
         self.filler.close()

@@ -97,9 +97,19 @@ class TTSEngine:
         if not text or not self.is_piper_ready():
             return
 
-        async with self._lock:
-            self._stopped = False
-            await self._do_speak(text)
+        try:
+            async with self._lock:
+                self._stopped = False
+                await asyncio.wait_for(self._do_speak(text), timeout=30.0)
+        except asyncio.TimeoutError:
+            logger.error("TTS speak() timed out after 30s")
+            self.stop()
+            if self.error_callback:
+                self.error_callback("TTS timed out")
+        except Exception as e:
+            logger.error("TTS speak() error: %s", e, exc_info=True)
+            if self.error_callback:
+                self.error_callback(f"TTS failed: {e}")
 
     async def _do_speak(self, text: str):
         """Inner implementation — protected by _lock."""
@@ -129,7 +139,7 @@ class TTSEngine:
             # Pre-fill buffer with ~500ms of audio before starting playback
             prebuffer = b""
             while len(prebuffer) < 22050:  # 1s of audio at 22050 Hz 16-bit
-                chunk = await proc.stdout.read(8192)
+                chunk = await asyncio.wait_for(proc.stdout.read(8192), timeout=5.0)
                 if not chunk:
                     break
                 prebuffer += chunk
@@ -138,7 +148,7 @@ class TTSEngine:
 
             # Stream remaining PCM
             while not self._stopped:
-                data = await proc.stdout.read(16384)
+                data = await asyncio.wait_for(proc.stdout.read(16384), timeout=10.0)
                 if not data:
                     break
                 await loop.run_in_executor(self._executor, self._safe_write, data)

@@ -10,6 +10,7 @@ company names, and gaps between the resume and job description.
 from __future__ import annotations
 import json
 import logging
+import re
 from typing import Any, Optional
 
 from core.agents.models import AgentState, ResumeAnalysis, ExtractedEntity
@@ -50,6 +51,8 @@ class ResumeAnalysisAgent:
         if self.progress_callback:
             self.progress_callback("analyzing_resume")
 
+        state.analysis_retries += 1
+
         merged = state.merged_doc_text or f"{state.resume_text}\n\n{state.job_description_text}"
         prompt = ANALYSIS_PROMPT.format(merged_text=merged[:8000])
 
@@ -61,11 +64,9 @@ class ResumeAnalysisAgent:
                              f"{len(analysis.github_links)} GitHub links, "
                              f"{len(analysis.company_mentions)} company mentions")
         except Exception as e:
-            logger.error("ResumeAnalysisAgent failed: %s", e)
-            state.error = str(e)
-            state.log.append(f"ResumeAnalysis: ERROR - {e}")
+            logger.error("ResumeAnalysisAgent failed (attempt %d/3): %s", state.analysis_retries, e)
+            state.log.append(f"ResumeAnalysis: ERROR (attempt {state.analysis_retries}/3) - {e}")
 
-        # Route back to supervisor
         return "supervisor", state
 
     async def _call_llm(self, prompt: str) -> str:
@@ -74,7 +75,7 @@ class ResumeAnalysisAgent:
         from core.brain import Brain
         brain = Brain()
         try:
-            return await brain.direct_query(prompt, max_tokens=800, temperature=0.3)
+            return await brain.direct_query(prompt, max_tokens=1500, temperature=0.3)
         except Exception as e:
             logger.error("LLM call failed: %s", e)
             raise
@@ -85,16 +86,25 @@ class ResumeAnalysisAgent:
         if cleaned.startswith("```"):
             cleaned = cleaned.split("\n", 1)[-1]
             cleaned = cleaned.rsplit("```", 1)[0]
+            # Remove any leading language-identifier line (e.g. "json")
+            cleaned = re.sub(r'^\w+\n', '', cleaned)
+        cleaned = ResumeAnalysisAgent._clean_json(cleaned)
         try:
             data = json.loads(cleaned)
         except json.JSONDecodeError:
-            # Fallback: try to find JSON block
-            import re
-            m = re.search(r"\{.*\}", cleaned, re.DOTALL)
-            if m:
-                data = json.loads(m.group())
-            else:
-                logger.warning("Could not parse LLM output as JSON; using defaults")
+            # Fallback 1: brace-depth matching
+            data = ResumeAnalysisAgent._extract_json_braces(cleaned)
+            if data is None:
+                # Fallback 2: greedy regex for {...} block
+                m = re.search(r'\{.*\}', cleaned, re.DOTALL)
+                if m:
+                    candidate = ResumeAnalysisAgent._clean_json(m.group())
+                    try:
+                        data = json.loads(candidate)
+                    except json.JSONDecodeError:
+                        data = None
+            if data is None:
+                logger.warning("Could not parse LLM output as JSON; using defaults. Raw[:500]=%s", raw[:500])
                 data = {}
 
         entities = []
@@ -113,3 +123,32 @@ class ResumeAnalysisAgent:
             gaps_vs_jd=data.get("gaps_vs_jd", []),
             raw_entities=entities,
         )
+
+    @staticmethod
+    def _extract_json_braces(text: str) -> dict | None:
+        """Brace-depth matching to extract a JSON object from text."""
+        brace_depth = 0
+        start = -1
+        for i, c in enumerate(text):
+            if c == '{':
+                if start == -1:
+                    start = i
+                brace_depth += 1
+            elif c == '}':
+                brace_depth -= 1
+                if brace_depth == 0 and start != -1:
+                    candidate = text[start:i+1]
+                    candidate = ResumeAnalysisAgent._clean_json(candidate)
+                    try:
+                        return json.loads(candidate)
+                    except json.JSONDecodeError:
+                        start = -1
+        return None
+
+    @staticmethod
+    def _clean_json(text: str) -> str:
+        """Fix common JSON formatting issues from LLM output."""
+        text = re.sub(r',\s*([\]}])', r'\1', text)
+        text = re.sub(r"(?<!\\)'", '"', text)
+        text = re.sub(r'[\x00-\x08\x0B\x0C\x0E-\x1F]', '', text)
+        return text.strip()

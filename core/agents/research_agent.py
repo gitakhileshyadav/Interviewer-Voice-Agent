@@ -47,7 +47,7 @@ class ResearchAgent:
 
         analysis = state.resume_analysis
         if not analysis:
-            state.log.append("Research: no analysis available, skipping")
+            state.log.append("Research: no analysis available, nothing to research")
             return "supervisor", state
 
         # ── Research GitHub repos ────────────────────────────────────

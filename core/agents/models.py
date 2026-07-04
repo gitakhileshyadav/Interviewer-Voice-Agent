@@ -75,3 +75,4 @@ class AgentState(BaseModel):
     error: Optional[str] = None
     log: list[str] = Field(default_factory=list)
     next_agent: str = "supervisor"
+    analysis_retries: int = 0

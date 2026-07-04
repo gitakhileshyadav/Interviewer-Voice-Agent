@@ -1,22 +1,21 @@
 """
 run.py
 ======
-Main entrypoint launcher for the Minimalist Engineering Interview Coach.
+Main entrypoint launcher for the AI Interview Coach dashboard.
 """
 
 import sys
 import os
 import logging
 
-# Set up logging to stdout & a log file in data
 os.makedirs("data", exist_ok=True)
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     handlers=[
         logging.StreamHandler(sys.stdout),
-        logging.FileHandler("data/coach.log", encoding="utf-8")
-    ]
+        logging.FileHandler("data/coach.log", encoding="utf-8"),
+    ],
 )
 
 # Silence noisy third-party logging
@@ -28,17 +27,25 @@ logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("Launcher")
 
 try:
-    # Add project root to python path to prevent import issues
     sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-    
-    from ui.ui import InterviewCoachUI
-    logger.info("Starting Interview Coach UI application...")
-    
-    app = InterviewCoachUI()
+
+    # Install admin log handler (writes to data/admin_logs.db)
+    try:
+        from admin.log_handler import AdminLogHandler
+        admin_handler = AdminLogHandler()
+        logging.getLogger().addHandler(admin_handler)
+        logger.info("Admin log handler installed.")
+    except Exception as e:
+        logger.warning("Could not install admin log handler: %s", e)
+
+    from ui.dashboard import DashboardApp
+    logger.info("Starting Dashboard application...")
+
+    app = DashboardApp()
     app.mainloop()
-    
+
 except ImportError as e:
-    logger.critical(f"Failed to start: missing dependencies. Please ensure requirements.txt is installed. Error: {e}")
+    logger.critical("Failed to start: missing dependencies. Error: %s", e)
     print("\nError: Missing required packages. Run: pip install -r requirements.txt\n")
 except Exception as e:
-    logger.critical(f"Unexpected error starting application: {e}", exc_info=True)
+    logger.critical("Unexpected error starting application: %s", e, exc_info=True)

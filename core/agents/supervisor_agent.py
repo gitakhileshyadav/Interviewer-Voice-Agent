@@ -101,22 +101,23 @@ class SupervisorAgent:
             self.progress_callback("supervising")
 
         state.log.append(f"Supervisor: evaluating state (analysis={'done' if state.resume_analysis else 'pending'}, "
+                         f"retries={state.analysis_retries}, "
                          f"repos={len(state.github_repos)}, companies={len(state.company_research)})")
 
-        # Check if all data is ready and compile briefing
         if state.resume_analysis and self._research_done(state):
             if self.progress_callback:
                 self.progress_callback("compiling_briefing")
             state.briefing = await self._compile_briefing(state)
             state.log.append("Supervisor: briefing compiled")
-            return None, state  # fall through to route()
+            return None, state
 
-        # Let route() decide next agent
         return None, state
 
     async def route(self, state: AgentState) -> str:
-        """Decide which agent to run next based on state."""
         if not state.resume_analysis:
+            if state.analysis_retries >= 3:
+                state.log.append("Supervisor: analysis failed after 3 attempts, skipping research")
+                return "compile"
             return "resume_analysis"
 
         if self._has_research_targets(state):
@@ -161,15 +162,14 @@ class SupervisorAgent:
 
     @staticmethod
     def _research_done(state: AgentState) -> bool:
-        """Check if research has been completed."""
-        analysis = state.resume_analysis
-        if not analysis:
+        if not state.resume_analysis:
             return False
-        has_targets = bool(analysis.github_links or analysis.company_mentions or analysis.other_links)
+        a = state.resume_analysis
+        has_targets = bool(a.github_links or a.company_mentions or a.other_links)
         if not has_targets:
             return True
         researched = len(state.github_repos) + len(state.company_research) + len(state.other_findings)
-        return researched >= len(analysis.github_links) + len(analysis.company_mentions) + len(analysis.other_links)
+        return researched >= len(a.github_links) + len(a.company_mentions) + len(a.other_links)
 
     @staticmethod
     def _has_research_targets(state: AgentState) -> bool:
